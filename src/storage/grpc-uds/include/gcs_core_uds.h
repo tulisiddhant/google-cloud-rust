@@ -29,6 +29,11 @@ extern "C" {
 // Returns `0` on success, or `-1` on error.
 int32_t gcs_core_start_inproc(const char* socket_path);
 
+// Starts the `gcscore.v1.GcsCore` gRPC-over-UDS server in-process with an
+// explicit upstream `grpc_subchannels` pool size (`<= 0` uses default/env).
+// Returns `0` on success, or `-1` on error.
+int32_t gcs_core_start_inproc_with_subchannels(const char* socket_path, int32_t grpc_subchannels);
+
 // Triggers graceful shutdown of the in-process server listening on
 // `socket_path` and blocks until its background Tokio runtime thread exits.
 // Returns `0` on success, or `-1` if no server is registered for `socket_path`.

@@ -487,6 +487,20 @@ static INPROC_SERVERS: std::sync::LazyLock<
 /// `socket_path` must be a valid, non-null, NUL-terminated C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcs_core_start_inproc(socket_path: *const c_char) -> i32 {
+    // SAFETY: Caller upholds `socket_path` pointer contract.
+    unsafe { gcs_core_start_inproc_with_subchannels(socket_path, 0) }
+}
+
+/// C-FFI entry point for launching the gRPC-over-UDS server **in-process** with an explicit
+/// upstream `grpc_subchannels` count (`<= 0` falls back to `GCS_CORE_GRPC_SUBCHANNELS` or `0`).
+///
+/// # Safety
+/// `socket_path` must be a valid, non-null, NUL-terminated C string pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcs_core_start_inproc_with_subchannels(
+    socket_path: *const c_char,
+    grpc_subchannels: i32,
+) -> i32 {
     std::panic::catch_unwind(|| {
         if socket_path.is_null() {
             return -1;
@@ -495,6 +509,14 @@ pub unsafe extern "C" fn gcs_core_start_inproc(socket_path: *const c_char) -> i3
         let sock = match unsafe { CStr::from_ptr(socket_path) }.to_str() {
             Ok(s) => s.to_owned(),
             Err(_) => return -1,
+        };
+        let resolved_subchannels: usize = if grpc_subchannels > 0 {
+            grpc_subchannels as usize
+        } else {
+            std::env::var("GCS_CORE_GRPC_SUBCHANNELS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0)
         };
         let shared = Shared::new();
         let srv_shared = shared.clone();
@@ -516,6 +538,7 @@ pub unsafe extern "C" fn gcs_core_start_inproc(socket_path: *const c_char) -> i3
                 let args = Args {
                     socket: srv_sock,
                     idle_secs: 0,
+                    grpc_subchannels: resolved_subchannels,
                     ..Default::default()
                 };
                 let listener = match bind_uds_listener(&args.socket) {
