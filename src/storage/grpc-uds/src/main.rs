@@ -38,9 +38,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_name("gcs-core")
-        .build()?;
+    let mut rtb = tokio::runtime::Builder::new_multi_thread();
+    rtb.enable_all().thread_name("gcs-core");
+    if args.tokio_workers > 0 {
+        rtb.worker_threads(args.tokio_workers);
+    }
+    let rt = rtb.build()?;
     rt.block_on(storage_grpc_uds::run(args))
 }

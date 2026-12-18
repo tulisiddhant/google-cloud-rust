@@ -26,6 +26,7 @@
 //! 3. **In-process background server (`gcs_core_start_inproc`):** Spawns the identical `GcsCore`
 //!    tonic server inside the caller's OS process on a background Tokio runtime thread.
 
+pub mod dataplane;
 pub mod service;
 pub mod session;
 pub mod shm;
@@ -38,25 +39,48 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, BufWriter, ReadBuf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::transport::Server;
 use tonic::transport::server::{Connected, UdsConnectInfo};
 
+enum UdsInner {
+    Raw(UnixStream),
+    Buffered(BufWriter<UnixStream>),
+}
+
 /// Wrapper around `tokio::net::UnixStream` that decrements `Shared::active_conns`
 /// and refreshes `Shared::last_rpc` when a client UDS connection closes (including on `SIGKILL`).
+///
+/// Optionally buffers outbound writes (via `BufWriter`) and forwards `poll_write_vectored`
+/// so HTTP/2 (`h2`) frame headers and DATA frames coalesce into large `send()` syscalls,
+/// avoiding Linux `epoll` wakeup storms across high vCPU counts.
 pub struct TrackedUnixStream {
-    inner: UnixStream,
+    inner: UdsInner,
     shared: Arc<Shared>,
+}
+
+impl TrackedUnixStream {
+    fn new(stream: UnixStream, shared: Arc<Shared>, write_buf_bytes: usize) -> Self {
+        let inner = if write_buf_bytes > 0 {
+            UdsInner::Buffered(BufWriter::with_capacity(write_buf_bytes, stream))
+        } else {
+            UdsInner::Raw(stream)
+        };
+        Self { inner, shared }
+    }
 }
 
 impl Connected for TrackedUnixStream {
     type ConnectInfo = UdsConnectInfo;
 
     fn connect_info(&self) -> Self::ConnectInfo {
-        self.inner.connect_info()
+        match &self.inner {
+            UdsInner::Raw(s) => s.connect_info(),
+            UdsInner::Buffered(b) => b.get_ref().connect_info(),
+        }
     }
 }
 
@@ -66,7 +90,10 @@ impl AsyncRead for TrackedUnixStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        match &mut self.inner {
+            UdsInner::Raw(s) => Pin::new(s).poll_read(cx, buf),
+            UdsInner::Buffered(b) => Pin::new(b).poll_read(cx, buf),
+        }
     }
 }
 
@@ -76,15 +103,42 @@ impl AsyncWrite for TrackedUnixStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        match &mut self.inner {
+            UdsInner::Raw(s) => Pin::new(s).poll_write(cx, buf),
+            UdsInner::Buffered(b) => Pin::new(b).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        match &mut self.inner {
+            UdsInner::Raw(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            UdsInner::Buffered(b) => Pin::new(b).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match &self.inner {
+            UdsInner::Raw(s) => s.is_write_vectored(),
+            UdsInner::Buffered(b) => b.is_write_vectored(),
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        match &mut self.inner {
+            UdsInner::Raw(s) => Pin::new(s).poll_flush(cx),
+            UdsInner::Buffered(b) => Pin::new(b).poll_flush(cx),
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        match &mut self.inner {
+            UdsInner::Raw(s) => Pin::new(s).poll_shutdown(cx),
+            UdsInner::Buffered(b) => Pin::new(b).poll_shutdown(cx),
+        }
     }
 }
 
@@ -148,6 +202,18 @@ pub struct Args {
     /// Per-client shared-memory region size served on `<socket>.shm` via `SCM_RIGHTS` (0 = disabled).
     #[arg(long, default_value_t = 256 * 1024 * 1024)]
     pub shm_size: usize,
+
+    /// Outbound userspace write buffer per gRPC UDS connection to coalesce HTTP/2 frames (0 = unbuffered).
+    #[arg(long, default_value_t = 512 * 1024)]
+    pub uds_write_buf: usize,
+
+    /// Serve the companion binary data plane (raw UDS + pre-mapped SHM lane pool) on `<socket>.data`.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub data_plane: bool,
+
+    /// Number of Tokio worker threads (0 = Tokio default / available CPUs).
+    #[arg(long, default_value_t = 0)]
+    pub tokio_workers: usize,
 }
 
 impl Default for Args {
@@ -164,6 +230,9 @@ impl Default for Args {
             tcp: None,
             require_session: false,
             shm_size: 256 * 1024 * 1024,
+            uds_write_buf: 512 * 1024,
+            data_plane: true,
+            tokio_workers: 0,
         }
     }
 }
@@ -331,6 +400,23 @@ pub async fn serve_with_listener(
     }
 
     let svc = service::GcsCoreService::new(&args, shared.clone(), shm).await?;
+    if args.data_plane {
+        let dp_path = format!("{}.data", args.socket);
+        let dp_listener = bind_uds_listener(&dp_path)?;
+        let dp_svc = svc.clone();
+        let dp_shared = shared.clone();
+        let dp_peer_check = args.peer_uid_check;
+        tokio::spawn(async move {
+            tokio::select! {
+                res = dataplane::serve_with_listener(dp_listener, dp_svc, dp_shared.clone(), dp_peer_check) => {
+                    if let Err(e) = res {
+                        tracing::error!("dataplane side channel: {e}");
+                    }
+                }
+                _ = dp_shared.wait_shutdown() => {}
+            }
+        });
+    }
     let reaper_sessions = svc.sessions();
     let reaper_handles = svc.handles();
     // SAFETY: `getuid()` is always safe to call and cannot fail.
@@ -403,6 +489,7 @@ pub async fn serve_with_listener(
     let uds_shared = shared.clone();
     let conn_shared = shared.clone();
     let uds_grpc = grpc.clone();
+    let uds_write_buf = args.uds_write_buf;
     let incoming = UnixListenerStream::new(listener).map(move |res| {
         res.map(|s| {
             conn_shared.active_conns.fetch_add(1, Ordering::Relaxed);
@@ -429,10 +516,7 @@ pub async fn serve_with_listener(
                     std::mem::size_of_val(&sz) as libc::socklen_t,
                 );
             }
-            TrackedUnixStream {
-                inner: s,
-                shared: conn_shared.clone(),
-            }
+            TrackedUnixStream::new(s, conn_shared.clone(), uds_write_buf)
         })
     });
 
@@ -466,6 +550,7 @@ pub async fn serve_with_listener(
     if !sock.starts_with('@') {
         let _ = std::fs::remove_file(&sock);
         let _ = std::fs::remove_file(format!("{sock}.shm"));
+        let _ = std::fs::remove_file(format!("{sock}.data"));
     }
     Ok(())
 }
@@ -518,16 +603,21 @@ pub unsafe extern "C" fn gcs_core_start_inproc_with_subchannels(
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(0)
         };
+        let inproc_threads: usize = std::env::var("GCS_CORE_INPROC_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
         let shared = Shared::new();
         let srv_shared = shared.clone();
         let srv_sock = sock.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel::<i32>(1);
         let join = std::thread::spawn(move || {
-            let rt = match tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .thread_name("gcs-core-inproc")
-                .build()
-            {
+            let mut rtb = tokio::runtime::Builder::new_multi_thread();
+            rtb.enable_all().thread_name("gcs-core-inproc");
+            if inproc_threads > 0 {
+                rtb.worker_threads(inproc_threads);
+            }
+            let rt = match rtb.build() {
                 Ok(rt) => rt,
                 Err(_) => {
                     let _ = tx.send(-1);

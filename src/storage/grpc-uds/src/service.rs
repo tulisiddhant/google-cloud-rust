@@ -43,6 +43,23 @@ pub struct OpenHandle {
 
 /// Reaps any open `ObjectDescriptor` handles whose owning client process (`pid`) has exited.
 pub fn reap_dead_handles(handles: &RwLock<HashMap<u64, OpenHandle>>) -> usize {
+    let has_dead = {
+        let guard = handles.read().unwrap();
+        if guard.is_empty() {
+            return 0;
+        }
+        guard.values().any(|h| {
+            if h.pid <= 0 {
+                return false;
+            }
+            // SAFETY: `kill(pid, 0)` performs an existence check without sending a signal.
+            let rc = unsafe { libc::kill(h.pid, 0) };
+            rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        })
+    };
+    if !has_dead {
+        return 0;
+    }
     let mut guard = handles.write().unwrap();
     let before = guard.len();
     guard.retain(|_, h| {
@@ -60,21 +77,26 @@ pub fn reap_dead_handles(handles: &RwLock<HashMap<u64, OpenHandle>>) -> usize {
 }
 
 /// The `GcsCore` service bridging local gRPC-over-UDS requests to `google-cloud-storage`.
+#[derive(Clone)]
 pub struct GcsCoreService {
     shm: Arc<crate::shm::Registry>,
+    shm_pools: Arc<crate::shm::PoolRegistry>,
     sessions: Arc<Sessions>,
     require_session: bool,
-    storage: Storage,
-    control: StorageControl,
+    endpoint: Option<String>,
+    subchannels: usize,
+    default_clients: Arc<tokio::sync::OnceCell<(Storage, StorageControl)>>,
     shared: Arc<Shared>,
     default_grpc: bool,
     chunk_size: usize,
     handles: Arc<RwLock<HashMap<u64, OpenHandle>>>,
-    next_handle: AtomicU64,
+    next_handle: Arc<AtomicU64>,
 }
 
 impl GcsCoreService {
-    /// Initializes a new `GcsCoreService` with pooled `Storage` and `StorageControl` clients.
+    /// Initializes a new `GcsCoreService` with lazily initialized fallback clients when
+    /// `args.require_session` is `false` (skipping default client construction entirely when
+    /// `--require-session` is enabled or all callers use `x-session` token lending).
     pub async fn new(
         args: &Args,
         shared: Arc<Shared>,
@@ -87,24 +109,90 @@ impl GcsCoreService {
                 .map(|n| n.get().max(4))
                 .unwrap_or(16)
         };
-        let mut sb = Storage::builder().with_grpc_subchannel_count(subchannels);
-        let mut cb = StorageControl::builder();
-        if let Some(e) = &args.endpoint {
-            sb = sb.with_endpoint(e.clone());
-            cb = cb.with_endpoint(e.clone());
-        }
         Ok(Self {
             shm,
+            shm_pools: Arc::new(crate::shm::PoolRegistry::new()),
             sessions: Arc::new(Sessions::new(args.endpoint.clone(), subchannels)),
             require_session: args.require_session,
-            storage: sb.build().await?,
-            control: cb.build().await?,
+            endpoint: args.endpoint.clone(),
+            subchannels,
+            default_clients: Arc::new(tokio::sync::OnceCell::new()),
             shared,
             default_grpc: args.default_transport.eq_ignore_ascii_case("grpc"),
             chunk_size: args.chunk_size,
             handles: Arc::new(RwLock::new(HashMap::new())),
-            next_handle: AtomicU64::new(1),
+            next_handle: Arc::new(AtomicU64::new(1)),
         })
+    }
+
+    async fn get_default_clients(&self) -> Result<(Storage, StorageControl), Status> {
+        let pair = self
+            .default_clients
+            .get_or_try_init(|| async {
+                let mut sb = Storage::builder().with_grpc_subchannel_count(self.subchannels);
+                let mut cb = StorageControl::builder();
+                if let Some(e) = &self.endpoint {
+                    sb = sb.with_endpoint(e.clone());
+                    cb = cb.with_endpoint(e.clone());
+                }
+                let storage = sb
+                    .build()
+                    .await
+                    .map_err(|e| Status::internal(format!("default storage client: {e}")))?;
+                let control = cb
+                    .build()
+                    .await
+                    .map_err(|e| Status::internal(format!("default control client: {e}")))?;
+                Ok::<_, Status>((storage, control))
+            })
+            .await?;
+        Ok((pair.0.clone(), pair.1.clone()))
+    }
+
+    /// Returns a reference to the multi-lane SHM pool registry.
+    pub fn shm_pools(&self) -> Arc<crate::shm::PoolRegistry> {
+        self.shm_pools.clone()
+    }
+
+    /// Returns a reference to the shared activity/shutdown tracker.
+    pub fn shared(&self) -> Arc<Shared> {
+        self.shared.clone()
+    }
+
+    /// Picks `(Storage, StorageControl)` for an explicit `(session_id, uid, pid)` tuple.
+    pub(crate) async fn pick_session(
+        &self,
+        session_id: Option<&str>,
+        uid: u32,
+        pid: i32,
+    ) -> Result<(Storage, StorageControl), Status> {
+        match session_id.filter(|s| !s.is_empty()) {
+            Some(id) => {
+                let s = self.sessions.get(id, uid, pid).await?;
+                Ok((s.storage.clone(), s.control.clone()))
+            }
+            None if self.require_session => Err(Status::unauthenticated("x-session required")),
+            None => self.get_default_clients().await,
+        }
+    }
+
+    /// Resolves an open `ObjectDescriptor` handle after verifying `(uid, pid)` ownership.
+    pub(crate) fn get_handle(
+        &self,
+        handle: u64,
+        uid: u32,
+        pid: i32,
+    ) -> Result<Arc<ObjectDescriptor>, Status> {
+        let guard = self.handles.read().unwrap();
+        let entry = guard
+            .get(&handle)
+            .ok_or_else(|| Status::not_found("unknown handle"))?;
+        if uid != u32::MAX && (entry.uid != uid || entry.pid != pid) {
+            return Err(Status::permission_denied(
+                "handle is bound to another process",
+            ));
+        }
+        Ok(entry.desc.clone())
     }
 
     /// Returns a reference to the per-caller `Sessions` registry.
@@ -130,21 +218,11 @@ impl GcsCoreService {
 
     async fn pick<T>(&self, req: &Request<T>) -> Result<(Storage, StorageControl), Status> {
         let (uid, pid) = Self::peer(req);
-        match req
-            .metadata()
-            .get("x-session")
-            .and_then(|v| v.to_str().ok())
-        {
-            Some(id) => {
-                let s = self.sessions.get(id, uid, pid).await?;
-                Ok((s.storage.clone(), s.control.clone()))
-            }
-            None if self.require_session => Err(Status::unauthenticated("x-session required")),
-            None => Ok((self.storage.clone(), self.control.clone())),
-        }
+        let session_id = req.metadata().get("x-session").and_then(|v| v.to_str().ok());
+        self.pick_session(session_id, uid, pid).await
     }
 
-    fn use_grpc(&self, t: i32) -> bool {
+    pub(crate) fn use_grpc(&self, t: i32) -> bool {
         match pb::Transport::try_from(t) {
             Ok(pb::Transport::Grpc) => true,
             Ok(pb::Transport::Json) => false,
@@ -152,7 +230,7 @@ impl GcsCoreService {
         }
     }
 
-    fn chunk(&self, requested: u32) -> usize {
+    pub(crate) fn chunk(&self, requested: u32) -> usize {
         if requested == 0 {
             self.chunk_size
         } else {
@@ -161,7 +239,7 @@ impl GcsCoreService {
     }
 }
 
-fn bucket_name(b: &str) -> String {
+pub(crate) fn bucket_name(b: &str) -> String {
     if b.starts_with("projects/") {
         b.to_string()
     } else {
@@ -169,7 +247,7 @@ fn bucket_name(b: &str) -> String {
     }
 }
 
-fn to_status(e: google_cloud_storage::Error) -> Status {
+pub(crate) fn to_status(e: google_cloud_storage::Error) -> Status {
     let msg = format!("{e}");
     if let Some(s) = e.status() {
         use google_cloud_gax::error::rpc::Code;
@@ -237,7 +315,7 @@ fn to_status(e: google_cloud_storage::Error) -> Status {
     Status::internal(msg)
 }
 
-fn read_range(offset: i64, length: i64) -> Option<ReadRange> {
+pub(crate) fn read_range(offset: i64, length: i64) -> Option<ReadRange> {
     if offset == 0 && length < 0 {
         None
     } else if offset < 0 {
@@ -249,7 +327,9 @@ fn read_range(offset: i64, length: i64) -> Option<ReadRange> {
     }
 }
 
-fn meta_from_highlights(h: &google_cloud_storage::model_ext::ObjectHighlights) -> pb::ObjectMeta {
+pub(crate) fn meta_from_highlights(
+    h: &google_cloud_storage::model_ext::ObjectHighlights,
+) -> pb::ObjectMeta {
     pb::ObjectMeta {
         size: h.size,
         generation: h.generation,
@@ -260,7 +340,7 @@ fn meta_from_highlights(h: &google_cloud_storage::model_ext::ObjectHighlights) -
     }
 }
 
-fn meta_from_object(o: &google_cloud_storage::model::Object) -> pb::ObjectMeta {
+pub(crate) fn meta_from_object(o: &google_cloud_storage::model::Object) -> pb::ObjectMeta {
     pb::ObjectMeta {
         size: o.size,
         generation: o.generation,
@@ -381,7 +461,7 @@ impl GcsCore for GcsCoreService {
         }
         let range = read_range(r.offset, r.length);
         let bucket = bucket_name(&r.bucket);
-        let (tx, rx) = mpsc::channel(16);
+        let (tx, rx) = mpsc::channel(4);
 
         if self.use_grpc(r.transport) {
             let mut open = storage.open_object(bucket, r.object);
@@ -485,7 +565,7 @@ impl GcsCore for GcsCoreService {
         let chunk = self.chunk(r.chunk_size);
         let range = read_range(r.offset, r.length);
         let bucket = bucket_name(&r.bucket);
-        let (tx, rx) = mpsc::channel(16);
+        let (tx, rx) = mpsc::channel(4);
 
         if self.use_grpc(r.transport) {
             let mut open = storage.open_object(bucket, r.object);
@@ -568,7 +648,7 @@ impl GcsCore for GcsCoreService {
             entry.desc.clone()
         };
         let chunk = self.chunk(r.chunk_size);
-        let (tx, rx) = mpsc::channel(16);
+        let (tx, rx) = mpsc::channel(4);
         let range = read_range(r.offset, r.length).unwrap_or_else(|| ReadRange::offset(0));
         tokio::spawn(async move {
             let resp = desc.read_range(range).await;
@@ -625,12 +705,38 @@ impl GcsCore for GcsCoreService {
             }
             match open.send().await {
                 Ok(mut w) => {
-                    while let Some(m) = inbound.message().await? {
-                        if let Some(pb::write_request::Msg::Data(d)) = m.msg {
+                    let (tx, mut rx) = mpsc::channel::<Bytes>(4);
+                    let appender = tokio::spawn(async move {
+                        while let Some(d) = rx.recv().await {
                             w.append(d).await.map_err(to_status)?;
                         }
+                        w.finalize().await.map_err(to_status)
+                    });
+                    let mut inbound_err: Option<Status> = None;
+                    loop {
+                        match inbound.message().await {
+                            Ok(Some(m)) => {
+                                if let Some(pb::write_request::Msg::Data(d)) = m.msg
+                                    && tx.send(d).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(status) => {
+                                inbound_err = Some(status);
+                                break;
+                            }
+                        }
                     }
-                    let obj = w.finalize().await.map_err(to_status)?;
+                    drop(tx);
+                    if let Some(status) = inbound_err {
+                        appender.abort();
+                        return Err(status);
+                    }
+                    let obj = appender
+                        .await
+                        .map_err(|e| Status::internal(format!("append task: {e}")))??;
                     return Ok(Response::new(pb::WriteObjectResponse {
                         size: obj.size,
                         generation: obj.generation,
@@ -649,7 +755,7 @@ impl GcsCore for GcsCoreService {
             }
         }
 
-        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
         let exact = header.known_size.filter(|&n| n >= 0).map(|n| n as u64);
         let mut wo =
             storage.write_object::<_, _, _, ChanSource>(bucket, object, ChanSource { rx, exact });

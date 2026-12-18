@@ -27,7 +27,7 @@ use google_cloud_storage::client::{Storage, StorageControl};
 use http::{HeaderMap, HeaderValue};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
-use tokio::sync::Mutex;
+use tokio::sync::RwLock as AsyncRwLock;
 
 /// Serves `Authorization: Bearer <token>` (and optional `x-goog-user-project`)
 /// from an in-memory cell refreshed by the host application via `UpdateToken`.
@@ -116,7 +116,7 @@ pub struct Session {
 
 /// Registry of active caller sessions.
 pub struct Sessions {
-    map: Mutex<HashMap<String, Arc<Session>>>,
+    map: AsyncRwLock<HashMap<String, Arc<Session>>>,
     endpoint: Option<String>,
     subchannels: usize,
 }
@@ -144,7 +144,7 @@ impl Sessions {
     /// Creates a new session registry.
     pub fn new(endpoint: Option<String>, subchannels: usize) -> Self {
         Self {
-            map: Mutex::new(HashMap::new()),
+            map: AsyncRwLock::new(HashMap::new()),
             endpoint,
             subchannels,
         }
@@ -179,7 +179,7 @@ impl Sessions {
             storage,
             control,
         });
-        self.map.lock().await.insert(s.id.clone(), s.clone());
+        self.map.write().await.insert(s.id.clone(), s.clone());
         Ok(s)
     }
 
@@ -187,7 +187,7 @@ impl Sessions {
     pub async fn get(&self, id: &str, uid: u32, pid: i32) -> Result<Arc<Session>, tonic::Status> {
         let s = self
             .map
-            .lock()
+            .read()
             .await
             .get(id)
             .cloned()
@@ -202,7 +202,7 @@ impl Sessions {
 
     /// Removes a session by ID after verifying that the caller's `(uid, pid)` matches the owner.
     pub async fn close(&self, id: &str, uid: u32, pid: i32) -> Result<(), tonic::Status> {
-        let mut guard = self.map.lock().await;
+        let mut guard = self.map.write().await;
         let s = guard
             .get(id)
             .ok_or_else(|| tonic::Status::unauthenticated("unknown session"))?;
@@ -217,24 +217,41 @@ impl Sessions {
 
     /// Removes a session by ID.
     pub async fn remove(&self, id: &str) {
-        self.map.lock().await.remove(id);
+        self.map.write().await.remove(id);
     }
 
     /// Returns the number of active sessions.
     pub async fn len(&self) -> usize {
-        self.map.lock().await.len()
+        self.map.read().await.len()
     }
 
     /// Returns `true` if no sessions are currently registered.
     pub async fn is_empty(&self) -> bool {
-        self.map.lock().await.is_empty()
+        self.map.read().await.is_empty()
     }
 
     /// Reaps any registered sessions whose owning client process (`peer_pid`) has exited
     /// (`kill(pid, 0) == -1 && errno == ESRCH`), freeing its pooled `Storage` / `StorageControl`
     /// instances even if the client crashed (`SIGKILL`) without calling `CloseSession`.
     pub async fn reap_dead_pids(&self) -> usize {
-        let mut guard = self.map.lock().await;
+        let has_dead = {
+            let guard = self.map.read().await;
+            if guard.is_empty() {
+                return 0;
+            }
+            guard.values().any(|s| {
+                if s.peer_pid <= 0 {
+                    return false;
+                }
+                // SAFETY: `kill(pid, 0)` with signal 0 performs an existence check without sending a signal.
+                let rc = unsafe { libc::kill(s.peer_pid, 0) };
+                rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            })
+        };
+        if !has_dead {
+            return 0;
+        }
+        let mut guard = self.map.write().await;
         let before = guard.len();
         guard.retain(|_, s| {
             if s.peer_pid <= 0 {

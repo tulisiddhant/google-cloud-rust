@@ -14,13 +14,13 @@
 
 //! Shared-memory zero-copy data plane (Linux `memfd_create` + `SCM_RIGHTS` + `mmap`).
 //!
-//! For each client connection on `<socket>.shm`, the server verifies `SO_PEERCRED`,
-//! allocates a sealed anonymous memory file (`memfd_create` with
-//! `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`), `mmap`s it into the server's address
-//! space, and sends the file descriptor over the Unix socket via `SCM_RIGHTS` alongside
-//! a 16-byte little-endian header `(region_id: u64, size: u64)`. During `ReadObjectShm`,
-//! object bytes are written directly into the shared mapping and only `(offset, len)`
-//! descriptors travel over gRPC.
+//! Supports both:
+//! - Legacy single-region `<socket>.shm` (`Registry` / `Region`) for `ReadObjectShm`.
+//! - High-throughput multi-lane `ShmPool` (`PoolRegistry` / `LaneGuard`) allocated via
+//!   `OP_ALLOC_SHM_POOL` on `<socket>.data`, where one sealed `memfd` (`MADV_HUGEPAGE`) is
+//!   partitioned into disjoint multi-slot lanes (`num_lanes × slots_per_lane × slot_size`) so
+//!   up to hundreds of concurrent readers operate with zero cross-lane synchronization and zero
+//!   `mmap`/`munmap` on the hot path.
 
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -200,6 +200,11 @@ impl Registry {
         if base == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error());
         }
+        // Best-effort THP hint to reduce TLB misses across large SHM mappings.
+        // SAFETY: `base` and `size` are a valid `mmap` mapping; `MADV_HUGEPAGE` is advisory.
+        unsafe {
+            let _ = libc::madvise(base, size, libc::MADV_HUGEPAGE);
+        }
         // SAFETY: `fd` is a valid `memfd` created with `MFD_ALLOW_SEALING`.
         if unsafe {
             libc::fcntl(
@@ -322,7 +327,7 @@ impl Registry {
     }
 }
 
-fn send_fd(sock: i32, fd: i32, payload: &[u8]) -> std::io::Result<()> {
+pub(crate) fn send_fd(sock: i32, fd: i32, payload: &[u8]) -> std::io::Result<()> {
     // SAFETY: `iov` references `payload` for the duration of `sendmsg`; `buf` is `u64`-aligned
     // and sized via `CMSG_SPACE` to hold one `i32` file descriptor in `SCM_RIGHTS`.
     unsafe {
@@ -358,4 +363,314 @@ fn send_fd(sock: i32, fd: i32, payload: &[u8]) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Maximum number of active multi-lane SHM pools per server.
+const MAX_ACTIVE_POOLS: usize = 64;
+/// Maximum size of a single SHM pool (4 GiB virtual address space, demand-paged).
+const MAX_POOL_BYTES: usize = 4 * 1024 * 1024 * 1024;
+
+/// A pre-mapped multi-lane shared-memory pool backed by a single sealed `memfd`.
+///
+/// The pool is divided into `num_lanes` disjoint lanes, each containing
+/// `slots_per_lane` slots of `slot_size` bytes. Concurrent readers operate on
+/// distinct lanes with zero cross-lane synchronization.
+pub struct ShmPool {
+    pub id: u64,
+    pub num_lanes: usize,
+    pub slots_per_lane: usize,
+    pub slot_size: usize,
+    pub total_size: usize,
+    pub peer_uid: u32,
+    pub peer_pid: i32,
+    base: *mut u8,
+    lane_locks: Vec<AtomicBool>,
+    fd: OwnedFd,
+}
+
+// SAFETY: `ShmPool` owns a sealed `MAP_SHARED` `memfd` mapping valid until `Drop`.
+// Each lane `[lane_base .. lane_base + slots_per_lane * slot_size)` is exclusively
+// written by the holder of its per-lane `LaneGuard` (`lane_locks[lane]`).
+unsafe impl Send for ShmPool {}
+// SAFETY: Disjoint lanes are independently locked by `lane_locks[lane]`.
+unsafe impl Sync for ShmPool {}
+
+/// RAII exclusive writer guard for one lane in a [`ShmPool`].
+pub struct LaneGuard {
+    pool: Arc<ShmPool>,
+    lane: usize,
+}
+
+impl LaneGuard {
+    /// Returns the slot size in bytes for this pool.
+    #[inline]
+    pub fn slot_size(&self) -> usize {
+        self.pool.slot_size
+    }
+
+    /// Returns the number of slots per lane in this pool.
+    #[inline]
+    pub fn slots_per_lane(&self) -> usize {
+        self.pool.slots_per_lane
+    }
+
+    /// Copies `data` into `(self.lane, slot)` at `offset_in_slot`.
+    /// Callers must call [`Self::publish`] (release fence) before signaling the peer.
+    #[inline]
+    pub fn write_slot(
+        &self,
+        slot: usize,
+        offset_in_slot: usize,
+        data: &[u8],
+    ) -> Result<(), String> {
+        if slot >= self.pool.slots_per_lane {
+            return Err(format!("shm slot {slot} >= {}", self.pool.slots_per_lane));
+        }
+        let end = offset_in_slot
+            .checked_add(data.len())
+            .ok_or_else(|| "shm slot offset overflow".to_string())?;
+        if end > self.pool.slot_size {
+            return Err(format!(
+                "shm slot overflow: {}+{} > {}",
+                offset_in_slot,
+                data.len(),
+                self.pool.slot_size
+            ));
+        }
+        let abs_off = (self.lane * self.pool.slots_per_lane + slot) * self.pool.slot_size
+            + offset_in_slot;
+        // SAFETY: `abs_off + data.len() <= self.pool.total_size` because `lane < num_lanes`,
+        // `slot < slots_per_lane`, and `offset_in_slot + data.len() <= slot_size`. This
+        // `LaneGuard` holds exclusive write ownership of `self.lane`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), self.pool.base.add(abs_off), data.len());
+        }
+        Ok(())
+    }
+
+    /// Issues a release fence ensuring all writes into the slot are visible before notification.
+    #[inline]
+    pub fn publish(&self) {
+        fence(Ordering::Release);
+    }
+}
+
+impl Drop for LaneGuard {
+    fn drop(&mut self) {
+        self.pool.lane_locks[self.lane].store(false, Ordering::Release);
+    }
+}
+
+impl ShmPool {
+    /// Raw file descriptor of the backing `memfd` for `SCM_RIGHTS` passing.
+    pub fn raw_fd(&self) -> i32 {
+        self.fd.as_raw_fd()
+    }
+
+    /// Acquires exclusive write access to `lane`, returning `None` if out of range or busy.
+    pub fn try_lock_lane(self: &Arc<Self>, lane: usize) -> Option<LaneGuard> {
+        let lock = self.lane_locks.get(lane)?;
+        if lock
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            Some(LaneGuard {
+                pool: self.clone(),
+                lane,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ShmPool {
+    fn drop(&mut self) {
+        // SAFETY: `self.base` and `self.total_size` came from a successful `libc::mmap`.
+        unsafe {
+            libc::munmap(self.base as *mut libc::c_void, self.total_size);
+        }
+    }
+}
+
+/// Registry of active multi-lane shared-memory pools.
+pub struct PoolRegistry {
+    pools: std::sync::RwLock<HashMap<u64, Arc<ShmPool>>>,
+    next: AtomicU64,
+}
+
+impl Default for PoolRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PoolRegistry {
+    /// Creates an empty pool registry.
+    pub fn new() -> Self {
+        Self {
+            pools: std::sync::RwLock::new(HashMap::new()),
+            next: AtomicU64::new(1),
+        }
+    }
+
+    /// Looks up a pool by ID using a read lock (fast path for hot reads).
+    pub fn get(&self, id: u64) -> Option<Arc<ShmPool>> {
+        self.pools.read().unwrap().get(&id).cloned()
+    }
+
+    /// Removes a pool by ID when its control connection closes.
+    pub fn remove(&self, id: u64) {
+        self.pools.write().unwrap().remove(&id);
+    }
+
+    /// Creates, seals, maps, and registers a new multi-lane `memfd` pool.
+    #[cfg(target_os = "linux")]
+    pub fn create(
+        &self,
+        num_lanes: usize,
+        slots_per_lane: usize,
+        slot_size: usize,
+        peer_uid: u32,
+        peer_pid: i32,
+    ) -> std::io::Result<Arc<ShmPool>> {
+        if num_lanes == 0 || slots_per_lane == 0 || slot_size == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "shm pool dimensions must be non-zero",
+            ));
+        }
+        let total_size = num_lanes
+            .checked_mul(slots_per_lane)
+            .and_then(|n| n.checked_mul(slot_size))
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "shm pool size overflow")
+            })?;
+        if total_size > MAX_POOL_BYTES || total_size > isize::MAX as usize {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("shm pool size {total_size} exceeds max {MAX_POOL_BYTES}"),
+            ));
+        }
+        if self.pools.read().unwrap().len() >= MAX_ACTIVE_POOLS {
+            return Err(std::io::Error::other("MAX_ACTIVE_POOLS reached"));
+        }
+        let name = std::ffi::CString::new("gcs-core-shmpool").unwrap();
+        // SAFETY: `name.as_ptr()` is a valid NUL-terminated C string.
+        let fd = unsafe {
+            libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a valid descriptor from `memfd_create`.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: `fd` is a valid `memfd` and `total_size <= isize::MAX`.
+        if unsafe { libc::ftruncate(fd.as_raw_fd(), total_size as libc::off_t) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a valid `memfd` truncated to `total_size` bytes.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                total_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if base == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        // Best-effort THP hint to reduce TLB misses across large multi-lane SHM pools.
+        // SAFETY: `base` and `total_size` are a valid `mmap` mapping; `MADV_HUGEPAGE` is advisory.
+        unsafe {
+            let _ = libc::madvise(base, total_size, libc::MADV_HUGEPAGE);
+        }
+        // SAFETY: `fd` is a valid `memfd` created with `MFD_ALLOW_SEALING`.
+        if unsafe {
+            libc::fcntl(
+                fd.as_raw_fd(),
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL,
+            )
+        } < 0
+        {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: `base` and `total_size` came from `mmap` above.
+            unsafe {
+                libc::munmap(base, total_size);
+            }
+            return Err(err);
+        }
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let mut lane_locks = Vec::with_capacity(num_lanes);
+        for _ in 0..num_lanes {
+            lane_locks.push(AtomicBool::new(false));
+        }
+        let pool = Arc::new(ShmPool {
+            id,
+            num_lanes,
+            slots_per_lane,
+            slot_size,
+            total_size,
+            peer_uid,
+            peer_pid,
+            base: base as *mut u8,
+            lane_locks,
+            fd,
+        });
+        self.pools.write().unwrap().insert(id, pool.clone());
+        Ok(pool)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn create(
+        &self,
+        _num_lanes: usize,
+        _slots_per_lane: usize,
+        _slot_size: usize,
+        _peer_uid: u32,
+        _peer_pid: i32,
+    ) -> std::io::Result<Arc<ShmPool>> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "memfd_create is Linux-only",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shm_pool_disjoint_lanes_and_bounds() {
+        let reg = PoolRegistry::new();
+        let pool = reg.create(4, 2, 4096, 1000, 1234).expect("create pool");
+        assert_eq!(pool.total_size, 4 * 2 * 4096);
+        assert!(reg.get(pool.id).is_some());
+
+        let g0 = pool.try_lock_lane(0).expect("lock lane 0");
+        assert!(pool.try_lock_lane(0).is_none(), "double lock must fail");
+        let g1 = pool.try_lock_lane(1).expect("lock lane 1");
+        assert!(pool.try_lock_lane(4).is_none(), "out of range lane");
+
+        g0.write_slot(0, 0, b"hello-lane-0").unwrap();
+        g0.write_slot(1, 10, b"slot-1").unwrap();
+        g0.publish();
+        assert!(g0.write_slot(2, 0, b"bad").is_err());
+        assert!(g0.write_slot(0, 4090, b"overflow-bytes").is_err());
+
+        g1.write_slot(0, 0, b"hello-lane-1").unwrap();
+        g1.publish();
+
+        drop(g0);
+        assert!(pool.try_lock_lane(0).is_some(), "lane 0 unlocked on drop");
+        drop(g1);
+        reg.remove(pool.id);
+        assert!(reg.get(pool.id).is_none());
+    }
 }

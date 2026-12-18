@@ -904,5 +904,516 @@ async fn json_404_and_412_status_mapping_and_inproc_lifecycle() -> anyhow::Resul
         !inproc_sock.exists(),
         "inproc socket should be removed after gcs_core_stop_inproc"
     );
+    let inproc_data_sock = PathBuf::from(format!("{}.data", inproc_sock.to_string_lossy()));
+    assert!(
+        !inproc_data_sock.exists(),
+        "inproc .data socket should be removed after gcs_core_stop_inproc"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn recv_fd_and_payload(sock: i32, payload: &mut [u8]) -> std::io::Result<i32> {
+    unsafe {
+        let mut iov = libc::iovec {
+            iov_base: payload.as_mut_ptr() as *mut libc::c_void,
+            iov_len: payload.len(),
+        };
+        let space = libc::CMSG_SPACE(std::mem::size_of::<i32>() as u32) as usize;
+        let mut cbuf = vec![0u64; space.div_ceil(std::mem::size_of::<u64>())];
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+        msg.msg_controllen = space as _;
+        let n = libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC);
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        if cmsg.is_null()
+            || (*cmsg).cmsg_level != libc::SOL_SOCKET
+            || (*cmsg).cmsg_type != libc::SCM_RIGHTS
+        {
+            return Err(std::io::Error::other("missing SCM_RIGHTS control message"));
+        }
+        let mut fd: i32 = -1;
+        std::ptr::copy_nonoverlapping(
+            libc::CMSG_DATA(cmsg),
+            &mut fd as *mut i32 as *mut u8,
+            std::mem::size_of::<i32>(),
+        );
+        Ok(fd)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dataplane_shm_pool_read_range_raw_and_cancel_via_grpc_mock() -> anyhow::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 70 KiB payload across 16 KiB slots => 4 full slots + 1 partial 6 KiB slot (exercises ping-pong + EOF).
+    let expected: Vec<u8> = (0..(70 * 1024)).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+    let expected_clone = expected.clone();
+
+    let mut mock = MockStorage::new();
+    mock.expect_bidi_read_object().return_once(move |request| {
+        let (_, _, mut requests) = request.into_parts();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            if let Some(Ok(_first)) = requests.recv().await {
+                let _ = tx
+                    .send(Ok(BidiReadObjectResponse {
+                        metadata: Some(ProtoObject {
+                            name: "dp-obj".to_string(),
+                            bucket: "projects/_/buckets/dp-bucket".to_string(),
+                            generation: 777,
+                            size: expected_clone.len() as i64,
+                            ..ProtoObject::default()
+                        }),
+                        ..BidiReadObjectResponse::default()
+                    }))
+                    .await;
+            }
+            while let Some(Ok(req)) = requests.recv().await {
+                for r in req.read_ranges {
+                    let start = r.read_offset as usize;
+                    let end = if r.read_length > 0 {
+                        (start + r.read_length as usize).min(expected_clone.len())
+                    } else {
+                        expected_clone.len()
+                    };
+                    // Stream in 8 KiB pieces so pump_shm coalesces across chunks and fills multiple slots.
+                    let slice = &expected_clone[start..end];
+                    let mut pos = 0;
+                    while pos < slice.len() {
+                        let next = (pos + 8192).min(slice.len());
+                        let is_last = next == slice.len();
+                        let _ = tx
+                            .send(Ok(BidiReadObjectResponse {
+                                object_data_ranges: vec![ObjectRangeData {
+                                    checksummed_data: Some(ChecksummedData {
+                                        content: slice[pos..next].to_vec(),
+                                        crc32c: None,
+                                    }),
+                                    read_range: Some(ProtoRange {
+                                        read_offset: (start + pos) as i64,
+                                        read_length: (next - pos) as i64,
+                                        read_id: r.read_id,
+                                    }),
+                                    range_end: is_last,
+                                }],
+                                ..BidiReadObjectResponse::default()
+                            }))
+                            .await;
+                        pos = next;
+                    }
+                }
+            }
+        });
+        Ok(tonic::Response::from(rx))
+    });
+
+    let (mock_endpoint, _mock_srv) = start_grpc_mock("127.0.0.1:0", mock).await?;
+    let dir = tempfile::tempdir()?;
+    let sock_path = dir.path().join("dp-grpc.sock");
+    let data_sock_path = dir.path().join("dp-grpc.sock.data");
+
+    let args = Args {
+        socket: sock_path.to_string_lossy().to_string(),
+        idle_secs: 0,
+        shm_size: 0,
+        require_session: true,
+        endpoint: Some(mock_endpoint),
+        ..Default::default()
+    };
+
+    let listener = bind_uds_listener(&args.socket)
+        .map_err(|e| anyhow::anyhow!("bind_uds_listener failed: {e}"))?;
+    let shared = Shared::new();
+    let srv_shared = shared.clone();
+    let srv_handle = tokio::spawn(async move {
+        let _ = serve_with_listener(args, listener, srv_shared).await;
+    });
+
+    let mut client = connect_uds(sock_path.clone()).await?;
+    let sess = client
+        .create_session(CreateSessionRequest {
+            access_token: "test-dp-token".to_string(),
+            expiry_unix_secs: 0,
+            quota_project: String::new(),
+        })
+        .await?
+        .into_inner();
+
+    let mut open_req = tonic::Request::new(OpenObjectRequest {
+        bucket: "dp-bucket".to_string(),
+        object: "dp-obj".to_string(),
+        generation: 0,
+    });
+    open_req
+        .metadata_mut()
+        .insert("x-session", sess.session_id.parse()?);
+    let opened = client.open_object(open_req).await?.into_inner();
+
+    // 1. Allocate a 4-lane x 2-slot x 16 KiB SHM pool over <socket>.data (OP_ALLOC_SHM_POOL = 0x30)
+    let ctrl_std = std::os::unix::net::UnixStream::connect(&data_sock_path)?;
+    {
+        use std::io::Write;
+        let mut req = [0u8; 6 + 12];
+        req[0] = 0x30;
+        req[2..6].copy_from_slice(&12u32.to_le_bytes());
+        req[6..10].copy_from_slice(&4u32.to_le_bytes()); // num_lanes
+        req[10..14].copy_from_slice(&2u32.to_le_bytes()); // slots_per_lane
+        req[14..18].copy_from_slice(&(16 * 1024u32).to_le_bytes()); // slot_size
+        (&ctrl_std).write_all(&req)?;
+    }
+    let mut reply = [0u8; 24];
+    let memfd = recv_fd_and_payload(ctrl_std.as_raw_fd(), &mut reply)?;
+    assert_eq!(u32::from_le_bytes(reply[0..4].try_into().unwrap()), 0);
+    let pool_id = u64::from_le_bytes(reply[4..12].try_into().unwrap());
+    let total_size = u64::from_le_bytes(reply[12..20].try_into().unwrap()) as usize;
+    let slot_size = u32::from_le_bytes(reply[20..24].try_into().unwrap()) as usize;
+    assert_eq!(total_size, 4 * 2 * 16 * 1024);
+    assert_eq!(slot_size, 16 * 1024);
+
+    let mapped = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            total_size,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            memfd,
+            0,
+        )
+    };
+    assert_ne!(mapped, libc::MAP_FAILED);
+    let shm_slice = unsafe { std::slice::from_raw_parts(mapped as *const u8, total_size) };
+
+    // 2. OP_READ_RANGE_SHM (0x23) on lane 2 across 5 ping-pong slots
+    let mut dp = UnixStream::connect(&data_sock_path).await?;
+    let lane_id = 2u32;
+    let mut rr_shm = [0u8; 6 + 36];
+    rr_shm[0] = 0x23;
+    rr_shm[2..6].copy_from_slice(&36u32.to_le_bytes());
+    rr_shm[6..14].copy_from_slice(&opened.handle.to_le_bytes());
+    rr_shm[14..22].copy_from_slice(&0i64.to_le_bytes());
+    rr_shm[22..30].copy_from_slice(&(expected.len() as i64).to_le_bytes());
+    rr_shm[30..38].copy_from_slice(&pool_id.to_le_bytes());
+    rr_shm[38..42].copy_from_slice(&lane_id.to_le_bytes());
+    dp.write_all(&rr_shm).await?;
+
+    let mut received = Vec::with_capacity(expected.len());
+    loop {
+        let mut hdr = [0u8; 8];
+        dp.read_exact(&mut hdr).await?;
+        let ftype = hdr[0];
+        let aux = hdr[1] as usize;
+        let flen = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+        match ftype {
+            6 => {
+                // FRAME_SHM_DATA
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                let off = (lane_id as usize * 2 + aux) * slot_size;
+                received.extend_from_slice(&shm_slice[off..off + flen]);
+                dp.write_all(&[0x01u8]).await?; // CTRL_ACK
+            }
+            7 => {
+                // FRAME_SHM_DATA_EOF
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                let off = (lane_id as usize * 2 + aux) * slot_size;
+                received.extend_from_slice(&shm_slice[off..off + flen]);
+                break;
+            }
+            3 => break, // FRAME_EOF
+            other => panic!("unexpected frame type {other}"),
+        }
+    }
+    assert_eq!(received, expected);
+
+    // 3. Immediately reuse lane 2 on a SECOND connection to verify zero drop(guard) race,
+    //    then cancel mid-stream with CTRL_CANCEL (0xFF) and wait for FRAME_CANCEL_ACK (8).
+    let mut dp2 = UnixStream::connect(&data_sock_path).await?;
+    dp2.write_all(&rr_shm).await?;
+    let mut first_hdr = [0u8; 8];
+    dp2.read_exact(&mut first_hdr).await?;
+    assert_eq!(first_hdr[0], 6, "expected first FRAME_SHM_DATA before cancel");
+    dp2.write_all(&[0xFFu8]).await?; // CTRL_CANCEL
+    loop {
+        let mut h = [0u8; 8];
+        dp2.read_exact(&mut h).await?;
+        if h[0] == 8 {
+            break; // FRAME_CANCEL_ACK
+        }
+        assert!(
+            h[0] == 6 || h[0] == 7 || h[0] == 3,
+            "unexpected frame while draining cancel: {}",
+            h[0]
+        );
+    }
+
+    // 4. OP_READ_RANGE_RAW (0x21) Tier 2 fallback over the same pooled connection dp2
+    let mut rr_raw = [0u8; 6 + 28];
+    rr_raw[0] = 0x21;
+    rr_raw[2..6].copy_from_slice(&28u32.to_le_bytes());
+    rr_raw[6..14].copy_from_slice(&opened.handle.to_le_bytes());
+    rr_raw[14..22].copy_from_slice(&0i64.to_le_bytes());
+    rr_raw[22..30].copy_from_slice(&(expected.len() as i64).to_le_bytes());
+    rr_raw[30..34].copy_from_slice(&(16 * 1024u32).to_le_bytes());
+    dp2.write_all(&rr_raw).await?;
+
+    let mut raw_received = Vec::with_capacity(expected.len());
+    loop {
+        let mut h = [0u8; 8];
+        dp2.read_exact(&mut h).await?;
+        let flen = u32::from_le_bytes(h[4..8].try_into().unwrap()) as usize;
+        match h[0] {
+            1 => {
+                // FRAME_RAW_DATA
+                let mut chunk = vec![0u8; flen];
+                dp2.read_exact(&mut chunk).await?;
+                raw_received.extend_from_slice(&chunk);
+            }
+            2 => {
+                // FRAME_RAW_DATA_EOF
+                let mut chunk = vec![0u8; flen];
+                dp2.read_exact(&mut chunk).await?;
+                raw_received.extend_from_slice(&chunk);
+                break;
+            }
+            3 => break,
+            other => panic!("unexpected raw frame type {other}"),
+        }
+    }
+    assert_eq!(raw_received, expected);
+
+    unsafe {
+        libc::munmap(mapped, total_size);
+        libc::close(memfd);
+    }
+    drop(dp);
+    drop(dp2);
+    drop(ctrl_std);
+
+    client.shutdown(Empty {}).await?;
+    srv_handle.await?;
+    assert!(!data_sock_path.exists(), ".data socket should be unlinked");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dataplane_shm_and_raw_read_object_json_via_httptest() -> anyhow::Result<()> {
+    use prost::Message;
+    use std::os::unix::io::AsRawFd;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let body: Vec<u8> = (0..(50 * 1024)).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+    let http_srv = HttpServer::run();
+    http_srv.expect(
+        Expectation::matching(all_of![
+            request::method_path("GET", "/storage/v1/b/json-dp-bkt/o/obj.bin"),
+            request::query(url_decoded(contains(("alt", "media")))),
+        ])
+        .times(2)
+        .respond_with(
+            status_code(200)
+                .append_header("content-type", "application/octet-stream")
+                .append_header("x-goog-generation", "888")
+                .append_header("x-goog-metageneration", "1")
+                .append_header("x-goog-stored-content-length", body.len().to_string())
+                .body(body.clone()),
+        ),
+    );
+
+    let dir = tempfile::tempdir()?;
+    let sock_path = dir.path().join("dp-json.sock");
+    let data_sock_path = dir.path().join("dp-json.sock.data");
+
+    let args = Args {
+        socket: sock_path.to_string_lossy().to_string(),
+        idle_secs: 0,
+        shm_size: 0,
+        require_session: true,
+        endpoint: Some(format!("http://{}", http_srv.addr())),
+        ..Default::default()
+    };
+    let listener = bind_uds_listener(&args.socket)
+        .map_err(|e| anyhow::anyhow!("bind_uds_listener failed: {e}"))?;
+    let shared = Shared::new();
+    let srv_shared = shared.clone();
+    let srv_handle = tokio::spawn(async move {
+        let _ = serve_with_listener(args, listener, srv_shared).await;
+    });
+
+    let mut client = connect_uds(sock_path.clone()).await?;
+    let sess = client
+        .create_session(CreateSessionRequest {
+            access_token: "test-json-dp-token".to_string(),
+            expiry_unix_secs: 0,
+            quota_project: String::new(),
+        })
+        .await?
+        .into_inner();
+
+    // Allocate 2-lane x 2-slot x 16 KiB SHM pool
+    let ctrl_std = std::os::unix::net::UnixStream::connect(&data_sock_path)?;
+    {
+        use std::io::Write;
+        let mut req = [0u8; 18];
+        req[0] = 0x30;
+        req[2..6].copy_from_slice(&12u32.to_le_bytes());
+        req[6..10].copy_from_slice(&2u32.to_le_bytes());
+        req[10..14].copy_from_slice(&2u32.to_le_bytes());
+        req[14..18].copy_from_slice(&(16 * 1024u32).to_le_bytes());
+        (&ctrl_std).write_all(&req)?;
+    }
+    let mut reply = [0u8; 24];
+    let memfd = recv_fd_and_payload(ctrl_std.as_raw_fd(), &mut reply)?;
+    let pool_id = u64::from_le_bytes(reply[4..12].try_into().unwrap());
+    let total_size = u64::from_le_bytes(reply[12..20].try_into().unwrap()) as usize;
+    let slot_size = u32::from_le_bytes(reply[20..24].try_into().unwrap()) as usize;
+    let mapped = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            total_size,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            memfd,
+            0,
+        )
+    };
+    assert_ne!(mapped, libc::MAP_FAILED);
+    let shm_slice = unsafe { std::slice::from_raw_parts(mapped as *const u8, total_size) };
+
+    let mut dp = UnixStream::connect(&data_sock_path).await?;
+    let bkt = b"json-dp-bkt";
+    let obj = b"obj.bin";
+    let sid = sess.session_id.as_bytes();
+
+    // 1. OP_READ_OBJECT_SHM (0x24)
+    let payload_len = 56 + bkt.len() + obj.len() + sid.len();
+    let mut frame = vec![0u8; 6 + payload_len];
+    frame[0] = 0x24;
+    frame[2..6].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    let p = &mut frame[6..];
+    p[0..8].copy_from_slice(&0i64.to_le_bytes());
+    p[8..16].copy_from_slice(&(-1i64).to_le_bytes());
+    p[16..24].copy_from_slice(&0i64.to_le_bytes());
+    p[24..32].copy_from_slice(&i64::MIN.to_le_bytes());
+    p[32] = Transport::Json as u8;
+    p[34..36].copy_from_slice(&(bkt.len() as u16).to_le_bytes());
+    p[36..38].copy_from_slice(&(obj.len() as u16).to_le_bytes());
+    p[38..40].copy_from_slice(&(sid.len() as u16).to_le_bytes());
+    p[40..44].copy_from_slice(&0u32.to_le_bytes());
+    p[44..52].copy_from_slice(&pool_id.to_le_bytes());
+    p[52..56].copy_from_slice(&1u32.to_le_bytes()); // lane 1
+    let mut cur = 56;
+    p[cur..cur + bkt.len()].copy_from_slice(bkt);
+    cur += bkt.len();
+    p[cur..cur + obj.len()].copy_from_slice(obj);
+    cur += obj.len();
+    p[cur..cur + sid.len()].copy_from_slice(sid);
+    dp.write_all(&frame).await?;
+
+    let mut got_meta = false;
+    let mut out = Vec::with_capacity(body.len());
+    loop {
+        let mut h = [0u8; 8];
+        dp.read_exact(&mut h).await?;
+        let flen = u32::from_le_bytes(h[4..8].try_into().unwrap()) as usize;
+        match h[0] {
+            4 => {
+                // FRAME_META
+                let mut mbuf = vec![0u8; flen];
+                dp.read_exact(&mut mbuf).await?;
+                let meta = ObjectMeta::decode(&mbuf[..])?;
+                assert_eq!(meta.generation, 888);
+                got_meta = true;
+            }
+            6 => {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                let off = (1 * 2 + h[1] as usize) * slot_size;
+                out.extend_from_slice(&shm_slice[off..off + flen]);
+                dp.write_all(&[0x01u8]).await?;
+            }
+            7 => {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                let off = (1 * 2 + h[1] as usize) * slot_size;
+                out.extend_from_slice(&shm_slice[off..off + flen]);
+                break;
+            }
+            3 => break,
+            other => panic!("unexpected frame type {other}"),
+        }
+    }
+    assert!(got_meta);
+    assert_eq!(out, body);
+
+    // 2. OP_READ_OBJECT_RAW (0x22)
+    let raw_payload_len = 44 + bkt.len() + obj.len() + sid.len();
+    let mut rframe = vec![0u8; 6 + raw_payload_len];
+    rframe[0] = 0x22;
+    rframe[2..6].copy_from_slice(&(raw_payload_len as u32).to_le_bytes());
+    let rp = &mut rframe[6..];
+    rp[0..8].copy_from_slice(&0i64.to_le_bytes());
+    rp[8..16].copy_from_slice(&(-1i64).to_le_bytes());
+    rp[16..24].copy_from_slice(&0i64.to_le_bytes());
+    rp[24..32].copy_from_slice(&i64::MIN.to_le_bytes());
+    rp[32] = Transport::Json as u8;
+    rp[34..36].copy_from_slice(&(bkt.len() as u16).to_le_bytes());
+    rp[36..38].copy_from_slice(&(obj.len() as u16).to_le_bytes());
+    rp[38..40].copy_from_slice(&(sid.len() as u16).to_le_bytes());
+    rp[40..44].copy_from_slice(&(16 * 1024u32).to_le_bytes());
+    let mut rcur = 44;
+    rp[rcur..rcur + bkt.len()].copy_from_slice(bkt);
+    rcur += bkt.len();
+    rp[rcur..rcur + obj.len()].copy_from_slice(obj);
+    rcur += obj.len();
+    rp[rcur..rcur + sid.len()].copy_from_slice(sid);
+    dp.write_all(&rframe).await?;
+
+    let mut raw_meta = false;
+    let mut raw_out = Vec::with_capacity(body.len());
+    loop {
+        let mut h = [0u8; 8];
+        dp.read_exact(&mut h).await?;
+        let flen = u32::from_le_bytes(h[4..8].try_into().unwrap()) as usize;
+        match h[0] {
+            4 => {
+                let mut mbuf = vec![0u8; flen];
+                dp.read_exact(&mut mbuf).await?;
+                let meta = ObjectMeta::decode(&mbuf[..])?;
+                assert_eq!(meta.generation, 888);
+                raw_meta = true;
+            }
+            1 => {
+                let mut chunk = vec![0u8; flen];
+                dp.read_exact(&mut chunk).await?;
+                raw_out.extend_from_slice(&chunk);
+            }
+            2 => {
+                let mut chunk = vec![0u8; flen];
+                dp.read_exact(&mut chunk).await?;
+                raw_out.extend_from_slice(&chunk);
+                break;
+            }
+            3 => break,
+            other => panic!("unexpected raw json frame type {other}"),
+        }
+    }
+    assert!(raw_meta);
+    assert_eq!(raw_out, body);
+
+    unsafe {
+        libc::munmap(mapped, total_size);
+        libc::close(memfd);
+    }
+    drop(dp);
+    drop(ctrl_std);
+
+    client.shutdown(Empty {}).await?;
+    srv_handle.await?;
     Ok(())
 }
